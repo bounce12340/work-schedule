@@ -17,7 +17,7 @@ struct AccessView: View {
                 VStack(alignment: .leading, spacing: 13) {
                     Image(systemName: "calendar.badge.checkmark")
                         .font(.system(size: 31, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(WorkspaceStyle.onAccent)
                         .frame(width: 66, height: 66)
                         .background(WorkspaceStyle.accent, in: RoundedRectangle(cornerRadius: 19))
                         .accessibilityHidden(true)
@@ -39,7 +39,9 @@ struct AccessView: View {
                     Button {
                         perform { try await store.login(email: normalizedEmail, password: password) }
                     } label: {
-                        Text("登入").font(.headline).frame(maxWidth: .infinity, minHeight: 30)
+                        Text("登入").font(.headline)
+                            .foregroundStyle(WorkspaceStyle.onAccent)
+                            .frame(maxWidth: .infinity, minHeight: 30)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)

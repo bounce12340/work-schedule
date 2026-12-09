@@ -6,6 +6,16 @@ struct WorkScheduleApp: App {
     @StateObject private var store: CloudStore
     @Environment(\.scenePhase) private var scenePhase
 
+    private struct AppleSession: Equatable {
+        let account: UUID
+        let generation: UUID
+    }
+
+    private var appleSession: AppleSession? {
+        guard store.isWorkspaceReady, let account = store.user?.appAccountToken else { return nil }
+        return AppleSession(account: account, generation: store.sessionGeneration)
+    }
+
     @MainActor
     init() {
         #if DEBUG && targetEnvironment(simulator)
@@ -20,41 +30,50 @@ struct WorkScheduleApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if store.user != nil {
+                if store.user != nil, store.isWorkspaceReady {
                     WorkspaceView(store: store)
+                } else if store.user != nil || store.status == .checking {
+                    InitialScheduleView(store: store)
                 } else {
                     AccessView(store: store)
                 }
             }
             .tint(WorkspaceStyle.accent)
             .task { await store.start() }
-            .task(id: store.user?.appAccountToken) {
-                guard let account = store.user?.appAccountToken else { return }
-                await NativeSubscriptions.listen(accountToken: account) { transactions in
+            .task(id: appleSession) { [session = appleSession] in
+                guard let session else { return }
+                await NativeSubscriptions.listen(accountToken: session.account, generation: session.generation) { transactions in
                     try Task.checkCancellation()
-                    guard store.user?.appAccountToken == account else { throw CloudError.noSession }
-                    try await store.syncAppleEntitlements(transactions)
+                    try await store.syncAppleEntitlements(transactions, generation: session.generation)
                 }
             }
-            .task(id: scenePhase == .active ? store.user?.appAccountToken : nil) {
-                guard scenePhase == .active, let account = store.user?.appAccountToken else { return }
-                _ = try? await NativeSubscriptions.refresh(accountToken: account) { transactions in
+            .task(id: scenePhase == .active ? appleSession : nil) { [session = appleSession] in
+                guard scenePhase == .active, let session else { return }
+                _ = try? await NativeSubscriptions.refresh(accountToken: session.account, generation: session.generation) { transactions in
                     try Task.checkCancellation()
-                    guard store.user?.appAccountToken == account else { throw CloudError.noSession }
-                    try await store.syncAppleEntitlements(transactions)
+                    try await store.syncAppleEntitlements(transactions, generation: session.generation)
                 }
             }
-            .onChange(of: scenePhase) { phase in
-                if phase == .active {
-                    Task { await store.retryConnection() }
-                }
+            .task(id: scenePhase) { [isActive = scenePhase == .active] in
+                guard !Task.isCancelled else { return }
+                await store.setForeground(isActive)
             }
         }
     }
 }
 
 enum WorkspaceStyle {
-    static let accent = Color(red: 0.02, green: 0.40, blue: 0.35)
+    static let accent = Color(uiColor: UIColor { traits in
+        switch (traits.userInterfaceStyle, traits.accessibilityContrast) {
+        case (.dark, .high): return UIColor(red: 0.52, green: 0.92, blue: 0.82, alpha: 1)
+        case (.dark, _): return UIColor(red: 0.39, green: 0.80, blue: 0.72, alpha: 1)
+        case (_, .high): return UIColor(red: 0.01, green: 0.30, blue: 0.26, alpha: 1)
+        default: return UIColor(red: 0.02, green: 0.40, blue: 0.35, alpha: 1)
+        }
+    })
+    static let onAccent = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? .black : .white
+    })
     static let canvas = Color(uiColor: .systemGroupedBackground)
     static let paper = Color(uiColor: .secondarySystemGroupedBackground)
 
@@ -111,20 +130,106 @@ struct EmptySchedule: View {
     }
 }
 
-struct WorkspaceView: View {
+private struct InitialScheduleView: View {
     @ObservedObject var store: CloudStore
 
+    private var canRetry: Bool { store.status == .offline || store.status == .failed }
+
     var body: some View {
-        TabView {
+        ScrollView {
+            VStack(spacing: 14) {
+                if canRetry {
+                    Image(systemName: "exclamationmark.icloud")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                } else {
+                    ProgressView()
+                }
+                Text(canRetry ? "暫時無法載入排程" : "正在載入雲端排程")
+                    .font(.title3.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text(canRetry ? store.message ?? "請檢查網路連線後重試。" : "首次同步完成後即可開始編輯。")
+                    .foregroundStyle(.secondary)
+                if canRetry {
+                    Button("重試") { Task { await store.retryConnection() } }
+                        .buttonStyle(.bordered)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 48)
+        }
+        .background(WorkspaceStyle.canvas)
+    }
+}
+
+struct WorkspaceView: View {
+    @ObservedObject var store: CloudStore
+    @State private var tab: Tab = .agenda
+
+    private enum Tab: Hashable { case agenda, month, projects, settings }
+
+    var body: some View {
+        TabView(selection: $tab) {
             NavigationStack { AgendaView(store: store) }
                 .tabItem { Label("排程", systemImage: "checklist") }
+                .tag(Tab.agenda)
             NavigationStack { MonthView(store: store) }
                 .tabItem { Label("月曆", systemImage: "calendar") }
+                .tag(Tab.month)
             NavigationStack { ProjectsView(store: store) }
                 .tabItem { Label("專案", systemImage: "chart.bar.xaxis") }
+                .tag(Tab.projects)
             NavigationStack { SettingsView(store: store) }
                 .tabItem { Label("設定", systemImage: "gearshape") }
+                .tag(Tab.settings)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if tab != .settings {
+                scheduleSyncNotice
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var scheduleSyncNotice: some View {
+        switch store.status {
+        case .conflict:
+            syncNotice("有排程需要確認", icon: "exclamationmark.icloud", actionLabel: "查看同步") {
+                tab = .settings
+            }
+        case .offline:
+            syncNotice("離線，排程可在此裝置編輯", icon: "icloud.slash")
+        case .failed:
+            syncNotice("暫時無法同步排程", icon: "exclamationmark.icloud", actionLabel: "重試") {
+                Task { await store.retryConnection() }
+            }
+        case .pending, .syncing:
+            if store.hasPendingChanges {
+                syncNotice("已存於此裝置，等待同步", icon: "icloud.and.arrow.up")
+            }
+        case .checking, .signedOut, .synced:
+            EmptyView()
+        }
+    }
+
+    private func syncNotice(_ title: String, icon: String, actionLabel: String? = nil,
+                            action: (() -> Void)? = nil) -> some View {
+        HStack(spacing: 12) {
+            Label(title, systemImage: icon)
+                .font(.subheadline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let actionLabel, let action {
+                Button(actionLabel, action: action)
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.vertical, 8)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(.bar)
     }
 }
 

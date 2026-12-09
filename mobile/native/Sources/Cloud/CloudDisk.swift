@@ -55,11 +55,18 @@ private struct KeychainIssue: LocalizedError {
 }
 
 struct ScheduleCache: Codable {
+    struct Conflict: Codable {
+        let remote: JSONObject
+        let updatedAt: Int64
+        let paths: [String]
+    }
+
     var user: CloudUser
     var state: JSONObject
     var base: JSONObject?
     var updatedAt: Int64?
     var dirty: Bool
+    var unresolvedConflict: Conflict? = nil
 }
 
 struct CloudDisk {
@@ -90,6 +97,18 @@ struct CloudDisk {
     func save(_ cache: ScheduleCache, token: String) throws {
         try write(cache, to: ownerURL(cache.user.email))
         try write(SessionIndex(fingerprint: Self.fingerprint(token), email: cache.user.email), to: indexURL)
+    }
+
+    /// Shelve a draft whose owner could not be verified before a new cache replaces it.
+    func preservePendingSchedule(email: String) throws {
+        guard let previous = try? load(email: email), previous.dirty else { return }
+        let filename = "\(Self.fingerprint(email.lowercased())).preserved-\(UUID().uuidString).json"
+        try write(previous, to: directory.appendingPathComponent(filename))
+        let index = try read(SessionIndex.self, at: indexURL)
+        if index?.email.caseInsensitiveCompare(email) == .orderedSame {
+            // The previous session index must never point at the new owner's file.
+            try deactivate()
+        }
     }
 
     func preventLegacyImport() throws {

@@ -25,6 +25,7 @@ struct AgendaView: View {
     }
 
     @ObservedObject var store: CloudStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var day = ScheduleDay(Date())
     @State private var period = Period.week
     @State private var filter: ScheduleItem.Kind?
@@ -63,7 +64,7 @@ struct AgendaView: View {
                                 OccurrenceRow(occurrence: occurrence) {
                                     store.editSchedule { $0.toggle(occurrence) }
                                 } open: { sheet = .occurrence(occurrence) }
-                                if occurrence.id != groups[date]?.last?.id { Divider().padding(.leading, 52) }
+                                if occurrence.id != groups[date]?.last?.id { Divider().padding(.leading, 66) }
                             }
                         }
                         .background(WorkspaceStyle.paper, in: RoundedRectangle(cornerRadius: 17))
@@ -94,13 +95,13 @@ struct AgendaView: View {
                     Toggle("隱藏已完成", isOn: $hideCompleted)
                 } label: { Label("篩選", systemImage: "line.3.horizontal.decrease.circle") }
                 Button {
-                    sheet = .item(ScheduleItem(title: "", date: day))
+                    sheet = .newItem(ScheduleItem(title: "", date: day))
                 } label: { Label("新增排程", systemImage: "plus") }
             }
         }
         .sheet(item: $sheet) { item in
             switch item {
-            case .item(let value): ItemEditor(store: store, item: value)
+            case .newItem(let value): ItemEditor(store: store, item: value, quickCapture: true)
             case .occurrence(let value): OccurrenceEditor(store: store, occurrence: value)
             case .note(let value): DailyNoteEditor(store: store, day: value)
             }
@@ -110,26 +111,30 @@ struct AgendaView: View {
     private var header: some View {
         let (first, last) = period.days(around: day)
         return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("排程總覽").font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
-                    Text(first == last ? first.rawValue : "\(first.rawValue) 至 \(last.rawValue)")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("排程總覽").font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(first == last ? first.rawValue : "\(first.rawValue) 至 \(last.rawValue)")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    datePicker
+                    todayButton
                 }
-                Spacer()
-                DatePicker(
-                    "選擇日期",
-                    selection: Binding(get: { day.date }, set: { day = ScheduleDay($0) }),
-                    displayedComponents: .date
-                )
-                .labelsHidden()
-                .accessibilityLabel("選擇日期")
+                VStack(alignment: .leading, spacing: 8) {
+                    datePicker
+                    todayButton
+                }
             }
-            Picker("顯示範圍", selection: $period) {
-                ForEach(Period.allCases) { Text($0.rawValue).tag($0) }
+            if dynamicTypeSize.isAccessibilitySize {
+                LabeledContent("顯示範圍") {
+                    periodPicker.labelsHidden().pickerStyle(.menu)
+                }
+            } else {
+                periodPicker.pickerStyle(.segmented)
             }
-            .pickerStyle(.segmented)
             Button {
                 sheet = .note(day)
             } label: { Label("每日筆記", systemImage: "note.text") }
@@ -138,14 +143,39 @@ struct AgendaView: View {
         .padding(17)
         .background(WorkspaceStyle.paper, in: RoundedRectangle(cornerRadius: 18))
     }
+
+    private var datePicker: some View {
+        DatePicker(
+            "選擇日期",
+            selection: Binding(get: { day.date }, set: { day = ScheduleDay($0) }),
+            displayedComponents: .date
+        )
+        .labelsHidden()
+        .accessibilityLabel("選擇日期")
+    }
+
+    private var todayButton: some View {
+        Button {
+            day = ScheduleDay(Date())
+        } label: {
+            Text("今天").frame(minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private var periodPicker: some View {
+        Picker("顯示範圍", selection: $period) {
+            ForEach(Period.allCases) { Text($0.rawValue).tag($0) }
+        }
+    }
 }
 
 enum AgendaSheet: Identifiable {
-    case item(ScheduleItem), occurrence(ScheduleOccurrence), note(ScheduleDay)
+    case newItem(ScheduleItem), occurrence(ScheduleOccurrence), note(ScheduleDay)
 
     var id: String {
         switch self {
-        case .item(let value): return "item-\(value.id)"
+        case .newItem(let value): return "item-\(value.id)"
         case .occurrence(let value): return "occurrence-\(value.id)"
         case .note(let value): return "note-\(value.rawValue)"
         }
@@ -161,7 +191,7 @@ struct OccurrenceRow: View {
         HStack(spacing: 12) {
             if occurrence.item.noticeOnly {
                 Image(systemName: "bell")
-                    .frame(width: 36, height: 44)
+                    .frame(minWidth: 44, minHeight: 44)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("只提示")
             } else {
@@ -169,10 +199,13 @@ struct OccurrenceRow: View {
                     Image(systemName: occurrence.done ? "checkmark.circle.fill" : "circle")
                         .font(.title2)
                         .foregroundStyle(WorkspaceStyle.color(occurrence.item.type))
-                        .frame(width: 36, height: 44)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(occurrence.done ? "標記未完成" : "標記完成")
+                .accessibilityLabel(occurrence.item.title)
+                .accessibilityValue(occurrence.done ? "已完成" : "未完成")
+                .accessibilityHint(occurrence.done ? "標記為未完成" : "標記為完成")
             }
             Button(action: open) {
                 HStack {
@@ -185,6 +218,7 @@ struct OccurrenceRow: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold)).foregroundStyle(.tertiary)

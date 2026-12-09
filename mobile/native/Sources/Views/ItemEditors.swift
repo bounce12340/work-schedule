@@ -4,17 +4,40 @@ import UIKit
 struct ItemEditor: View {
     @ObservedObject var store: CloudStore
     @Environment(\.dismiss) private var dismiss
-    @State var item: ScheduleItem
+    @FocusState private var titleIsFocused: Bool
+    @State private var item: ScheduleItem
     @State private var tagText = ""
     @State private var step = ""
+    @State private var didFocusTitle = false
+    @State private var didSave = false
+    private let quickCapture: Bool
+
+    init(store: CloudStore, item: ScheduleItem, quickCapture: Bool = false) {
+        self.store = store
+        _item = State(initialValue: item)
+        self.quickCapture = quickCapture
+    }
 
     private var schedule: ScheduleDocument { ScheduleDocument(store.state) }
+    private var trimmedTitle: String { item.title.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("基本資料") {
                     TextField("名稱", text: $item.title)
+                        .focused($titleIsFocused)
+                        .submitLabel(quickCapture ? .done : .return)
+                        .onSubmit {
+                            if quickCapture { save() }
+                        }
+                        .task {
+                            guard quickCapture, !didFocusTitle else { return }
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            didFocusTitle = true
+                            titleIsFocused = true
+                        }
                     Picker("類型", selection: $item.type) {
                         ForEach(ScheduleItem.Kind.allCases) { kind in
                             Text(WorkspaceStyle.title(kind)).tag(kind)
@@ -98,13 +121,13 @@ struct ItemEditor: View {
                     }
                 }
             }
-            .navigationTitle("排程資料")
+            .navigationTitle(quickCapture ? "新增排程" : "排程資料")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("儲存", action: save)
-                        .disabled(item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(trimmedTitle.isEmpty || didSave)
                 }
             }
             .onAppear { tagText = item.tags.joined(separator: ", ") }
@@ -134,7 +157,10 @@ struct ItemEditor: View {
     }
 
     private func save() {
-        item.title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmedTitle
+        guard !didSave, !title.isEmpty else { return }
+        didSave = true
+        item.title = title
         item.tags = tagText.split(whereSeparator: { ",，、".contains($0) })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }

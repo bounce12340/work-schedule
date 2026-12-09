@@ -5,6 +5,7 @@ import Foundation
 final class CloudStore: ObservableObject {
     @Published private(set) var state: JSONObject = CloudStore.emptySnapshot()
     @Published private(set) var user: CloudUser?
+    @Published private(set) var isWorkspaceReady = false
     @Published private(set) var status: CloudStatus = .signedOut
     @Published private(set) var message: String?
     @Published private(set) var conflict: CloudConflict?
@@ -13,21 +14,32 @@ final class CloudStore: ObservableObject {
     private let disk: CloudDisk
     private let vault: SessionVault
     private let readLegacy: @MainActor () async -> LegacyScheduleProbe
+    private let waitForSync: @MainActor (Duration) async throws -> Void
     private var token: String?
     private(set) var sessionGeneration = UUID()
     private var base: JSONObject?
     private var updatedAt: Int64?
     private var dirty = false
-    private var syncTask: Task<Void, Never>?
+    var hasPendingChanges: Bool { dirty }
+    private var scheduledSync: Task<Void, Never>?
+    private var automaticSync: Task<Void, Never>?
+    private var retryStep = 0
+    private var isForeground = true
     private var managingSession = false
     private var syncing = false
+    private var entitlementRevision = 0
+    private var appleSyncWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    private static let retryDelays: [Duration] = [.seconds(2), .seconds(4), .seconds(8), .seconds(16), .seconds(30), .seconds(60)]
 
     init(api: CloudAPI = CloudAPI(), disk: CloudDisk = CloudDisk(),
-         vault: SessionVault = .keychain, readLegacy: (@MainActor () async -> LegacyScheduleProbe)? = nil) {
+         vault: SessionVault = .keychain, readLegacy: (@MainActor () async -> LegacyScheduleProbe)? = nil,
+         waitForSync: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.api = api
         self.disk = disk
         self.vault = vault
         self.readLegacy = readLegacy ?? { await LegacyScheduleReader().read() }
+        self.waitForSync = waitForSync
     }
 
     static func supports(_ snapshot: JSONObject) -> Bool {
@@ -64,21 +76,33 @@ final class CloudStore: ObservableObject {
             }
             token = savedToken
             do {
-                if let cache = try disk.active(token: savedToken), Self.supports(cache.state) {
+                if let cache = try disk.active(token: savedToken), Self.isVerified(cache) {
                     apply(cache)
                 }
             } catch {
                 message = error.localizedDescription
             }
-            try await synchronize(generation: generation)
+            await runSync(generation: generation)
         } catch {
             if sessionGeneration == generation { report(error) }
         }
     }
 
     func retryConnection() async {
-        if user == nil { await start() }
-        else { await sync() }
+        resetRetry()
+        if token == nil { await start() }
+        else { await runSync(generation: sessionGeneration) }
+    }
+
+    func setForeground(_ foreground: Bool) async {
+        guard !Task.isCancelled, isForeground != foreground else { return }
+        isForeground = foreground
+        if foreground {
+            await retryConnection()
+        } else {
+            cancelScheduledSync()
+            automaticSync?.cancel()
+        }
     }
 
     func login(email: String, password: String) async throws {
@@ -141,11 +165,11 @@ final class CloudStore: ObservableObject {
     private static let freeProjectLimit = 3
 
     func canAddProject(in collection: String) -> Bool {
-        user?.isPro == true || (state[collection]?.array?.count ?? 0) < Self.freeProjectLimit
+        isWorkspaceReady && (user?.isPro == true || (state[collection]?.array?.count ?? 0) < Self.freeProjectLimit)
     }
 
     func updateState(_ edit: (inout JSONObject) -> Void) {
-        guard user != nil, token != nil else { return }
+        guard isWorkspaceReady, user != nil, token != nil else { return }
         var next = state
         edit(&next)
         guard next != state, Self.supports(next) else { return }
@@ -162,17 +186,46 @@ final class CloudStore: ObservableObject {
         message = nil
         do { try persist() }
         catch { report(error) }
-        scheduleSync()
+        resetRetry()
+        scheduleSync(after: .milliseconds(1_200))
     }
 
     func sync() async {
-        await sync(generation: sessionGeneration)
+        resetRetry()
+        await runSync(generation: sessionGeneration)
     }
 
-    private func sync(generation: UUID) async {
-        do { try await synchronize(generation: generation) }
+    private func runSync(generation: UUID, verifyingUser: Bool = false) async {
+        guard sessionGeneration == generation, let token, !syncing, conflict == nil else { return }
+        syncing = true
+        let previousStatus = status
+        let previousMessage = message
+        let wasDirty = dirty
+        defer { if sessionGeneration == generation { syncing = false } }
+        do {
+            try await synchronize(token: token, generation: generation, verifyingUser: verifyingUser)
+            guard sessionGeneration == generation else { return }
+            if dirty, conflict == nil { scheduleRetry() }
+            else { resetRetry() }
+        }
         catch {
-            if sessionGeneration == generation { report(error) }
+            guard sessionGeneration == generation else { return }
+            if Self.isCancellation(error) {
+                if status == .syncing {
+                    if isWorkspaceReady, wasDirty, !dirty {
+                        status = .synced
+                    } else {
+                        status = previousStatus == .checking ? .failed : previousStatus
+                    }
+                    message = previousMessage
+                }
+                // The next foreground may have arrived while a cancelled request was unwinding.
+                scheduleRetry()
+            } else {
+                report(error)
+                if Self.isRecoverable(error) { scheduleRetry() }
+                else { cancelScheduledSync() }
+            }
         }
     }
 
@@ -181,9 +234,10 @@ final class CloudStore: ObservableObject {
         let generation = sessionGeneration
         let merged = SnapshotMerge.merge(base: base, local: state, remote: conflict.remote, choice: choice)
         adoptResolution(merged.state, against: conflict.remote, at: conflict.updatedAt)
+        resetRetry()
         do {
             try persist()
-            if dirty { try await synchronize(generation: generation) }
+            if dirty { await runSync(generation: generation) }
         } catch {
             if sessionGeneration == generation { report(error) }
         }
@@ -231,14 +285,37 @@ final class CloudStore: ObservableObject {
     func syncAppleEntitlements(_ signedTransactions: [String], generation: UUID? = nil) async throws {
         guard !signedTransactions.isEmpty else { return }
         let generation = generation ?? sessionGeneration
+        try Task.checkCancellation()
+        guard sessionGeneration == generation, let account = user?.email.lowercased() else {
+            throw CloudError.noSession
+        }
+
+        // Wait for the previous submission and its response before sending this account's next receipt.
+        if appleSyncWaiters[account] == nil {
+            appleSyncWaiters[account] = []
+        } else {
+            await withCheckedContinuation { appleSyncWaiters[account, default: []].append($0) }
+        }
+        defer {
+            if appleSyncWaiters[account]?.isEmpty == false {
+                appleSyncWaiters[account]?.removeFirst().resume()
+            } else {
+                appleSyncWaiters[account] = nil
+            }
+        }
+
         for start in stride(from: 0, to: signedTransactions.count, by: 20) {
+            try Task.checkCancellation()
             let batch = signedTransactions[start ..< min(start + 20, signedTransactions.count)]
             let plan = try await authorized("POST", "/api/plan/apple",
                                             body: ["signedTransactions": .array(batch.map(JSONValue.string))], generation: generation)
             guard sessionGeneration == generation, var current = user else { throw CloudError.noSession }
-            current.plan = plan["plan"]?.string
+            guard plan["ok"] == .bool(true), let confirmed = plan["plan"]?.string,
+                  confirmed == "free" || confirmed == "pro" else { throw CloudError.malformedResponse }
+            current.plan = confirmed
             current.source = plan["planSource"]?.string
             current.expiresAt = plan["planExpiresAt"]?.int.map(Int64.init)
+            entitlementRevision += 1
             user = current
             try persist()
         }
@@ -264,6 +341,15 @@ final class CloudStore: ObservableObject {
         let user: CloudUser
         let state: JSONObject?
         let updatedAt: Int64?
+
+        private enum CodingKeys: String, CodingKey { case user, state, updatedAt }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            user = try values.decode(CloudUser.self, forKey: .user)
+            state = try values.decode(Optional<JSONObject>.self, forKey: .state)
+            updatedAt = try values.decode(Optional<Int64>.self, forKey: .updatedAt)
+        }
     }
 
     private struct WriteResult: Decodable {
@@ -281,6 +367,8 @@ final class CloudStore: ObservableObject {
 
     private func authenticate(_ path: String, body: JSONObject) async throws {
         guard !managingSession, user == nil else { return }
+        retireSyncTasks()
+        token = nil
         let generation = sessionGeneration
         managingSession = true
         defer { if sessionGeneration == generation { managingSession = false } }
@@ -290,50 +378,60 @@ final class CloudStore: ObservableObject {
         let authorization = try reply.decode(Authentication.self)
         try vault.write(authorization.token)
         token = authorization.token
-        user = authorization.user
         status = .checking
-        let cache = try? disk.load(email: authorization.user.email)
-        if let cache, cache.user.matches(authorization.user), Self.supports(cache.state),
-           authorization.user.id != nil {
+        user = authorization.user
+        if let cache = matchingCache(for: authorization.user), Self.isVerified(cache) {
             apply(cache)
         }
-        do { try await synchronize(generation: generation, verifyingUser: true) }
-        catch {
-            if sessionGeneration == generation { report(error) }
-        }
+        await runSync(generation: generation, verifyingUser: true)
     }
 
-    private func synchronize(generation: UUID, verifyingUser: Bool = false) async throws {
-        guard sessionGeneration == generation, let token, !syncing, conflict == nil else { return }
-        syncing = true
-        defer { if sessionGeneration == generation { syncing = false } }
+    private func synchronize(token: String, generation: UUID, verifyingUser: Bool) async throws {
+        try Task.checkCancellation()
         status = .syncing
         message = nil
-        if !dirty || user == nil || verifyingUser {
+        if !isWorkspaceReady || !dirty || verifyingUser {
+            let planAtRequest = entitlementRevision
             let reply = try await api.send("GET", "/api/state", token: token)
             guard sessionGeneration == generation else { return }
+            try Task.checkCancellation()
             try validateSession(reply)
             let remote = try reply.decode(Remote.self)
+            guard (remote.state == nil) == (remote.updatedAt == nil) else { throw CloudError.malformedResponse }
             if let remoteState = remote.state, !Self.supports(remoteState) { throw CloudError.invalidState }
-            if let previous = user, !previous.matches(remote.user) {
+            let previous = user
+            if let previous, !previous.matches(remote.user) {
                 try clearSession()
                 throw CloudError.noSession
             }
-            if user == nil, let cache = try? disk.load(email: remote.user.email),
-               cache.user.matches(remote.user), Self.supports(cache.state) {
-                apply(cache)
+            if !isWorkspaceReady {
+                if let cache = recoverableCache(for: remote.user, token: token) {
+                    applyState(cache)
+                } else {
+                    try disk.preservePendingSchedule(email: remote.user.email)
+                }
             }
-            user = remote.user
-            if let remoteState = remote.state, let remoteDate = remote.updatedAt {
+            var confirmed = remote.user
+            if entitlementRevision != planAtRequest, let previous {
+                // The plan POST confirmed these fields while this state GET was in flight.
+                confirmed.plan = previous.plan
+                confirmed.source = previous.source
+                confirmed.expiresAt = previous.expiresAt
+            }
+            user = confirmed
+            if conflict == nil, let remoteState = remote.state, let remoteDate = remote.updatedAt {
                 mergeRemote(remoteState, at: remoteDate)
             }
+            isWorkspaceReady = true
             try persist()
         }
         try await pushPending(for: token, generation: generation)
         guard sessionGeneration == generation, !dirty, conflict == nil else { return }
+        try Task.checkCancellation()
         if disk.allowsLegacyImport() {
             let probe = await readLegacy()
             guard sessionGeneration == generation else { return }
+            try Task.checkCancellation()
             // A user can edit the native schedule while WebKit is opening its
             // old store. Settle those edits before comparing the legacy branch.
             try await pushPending(for: token, generation: generation)
@@ -346,7 +444,8 @@ final class CloudStore: ObservableObject {
 
     private func pushPending(for token: String, generation: UUID) async throws {
         var retriedConflict = false
-        while sessionGeneration == generation, dirty, conflict == nil {
+        while sessionGeneration == generation, isWorkspaceReady, dirty, conflict == nil {
+            try Task.checkCancellation()
             let sent = state
             let reply = try await api.send("PUT", "/api/state", body: [
                 "state": .object(sent), "baseUpdatedAt": updatedAt.map { .number(Double($0)) } ?? .null,
@@ -459,27 +558,65 @@ final class CloudStore: ObservableObject {
         try reply.validate()
     }
 
+    private func matchingCache(for user: CloudUser) -> ScheduleCache? {
+        guard let accountID = user.appAccountToken ?? user.id,
+              let cache = try? disk.load(email: user.email), Self.supports(cache.state),
+              accountID == (cache.user.appAccountToken ?? cache.user.id) else { return nil }
+        return cache
+    }
+
+    private func recoverableCache(for user: CloudUser, token: String) -> ScheduleCache? {
+        if let cache = try? disk.active(token: token), Self.supports(cache.state), cache.user.matches(user) {
+            return cache
+        }
+        return matchingCache(for: user)
+    }
+
+    private static func isVerified(_ cache: ScheduleCache) -> Bool {
+        // The native state response supplies a stable account token, even when it has no saved schedule.
+        Self.supports(cache.state) && (cache.user.appAccountToken != nil || cache.updatedAt != nil)
+    }
+
     private func apply(_ cache: ScheduleCache) {
-        state = ScheduleDocument(cache.state).state
+        applyState(cache)
         user = cache.user
+        isWorkspaceReady = true
+    }
+
+    private func applyState(_ cache: ScheduleCache) {
+        state = ScheduleDocument(cache.state).state
         base = cache.base.map { ScheduleDocument($0).state }
         updatedAt = cache.updatedAt
         dirty = cache.dirty && state != base
+        if dirty, let saved = cache.unresolvedConflict {
+            conflict = CloudConflict(remote: saved.remote, updatedAt: saved.updatedAt, paths: saved.paths)
+            status = .conflict
+        }
     }
 
     private func persist() throws {
-        guard let user, let token else { return }
-        try disk.save(ScheduleCache(user: user, state: state, base: base, updatedAt: updatedAt, dirty: dirty), token: token)
+        guard isWorkspaceReady, let user, let token else { return }
+        let unresolved = conflict.map { ScheduleCache.Conflict(remote: $0.remote, updatedAt: $0.updatedAt, paths: $0.paths) }
+        let cache = ScheduleCache(user: user, state: state, base: base, updatedAt: updatedAt, dirty: dirty,
+                                  unresolvedConflict: unresolved)
+        try disk.save(cache, token: token)
+    }
+
+    private func retireSyncTasks() {
+        sessionGeneration = UUID()
+        resetRetry()
+        automaticSync?.cancel()
+        automaticSync = nil
+        syncing = false
     }
 
     private func clearSession() throws {
-        sessionGeneration = UUID()
+        retireSyncTasks()
         managingSession = false
-        syncTask?.cancel()
-        syncTask = nil
-        syncing = false
         token = nil
+        isWorkspaceReady = false
         user = nil
+        entitlementRevision = 0
         state = Self.emptySnapshot()
         base = nil
         updatedAt = nil
@@ -494,31 +631,66 @@ final class CloudStore: ObservableObject {
     }
 
     private func report(_ error: Error) {
-        if error is CancellationError || (error as? URLError)?.code == .cancelled {
-            if status == .syncing { status = user == nil ? .signedOut : .pending }
-            return
-        }
         status = error is URLError && user != nil ? .offline : .failed
         message = error.localizedDescription
     }
 
-    private func scheduleSync() {
-        guard conflict == nil else { return }
+    private static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    private static func isRecoverable(_ error: Error) -> Bool {
+        if let error = error as? URLError {
+            switch error.code {
+            case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed,
+                 .notConnectedToInternet, .resourceUnavailable, .internationalRoamingOff, .callIsActive, .dataNotAllowed:
+                return true
+            default:
+                return false
+            }
+        }
+        guard let response = (error as? CloudError)?.statusCode else { return false }
+        return response == 408 || response == 429 || (500...599).contains(response)
+    }
+
+    private func cancelScheduledSync() {
+        scheduledSync?.cancel()
+        scheduledSync = nil
+    }
+
+    private func resetRetry() {
+        retryStep = 0
+        cancelScheduledSync()
+    }
+
+    private func scheduleRetry() {
+        guard isForeground, token != nil, conflict == nil, scheduledSync == nil else { return }
+        let delay = Self.retryDelays[retryStep]
+        retryStep = min(retryStep + 1, Self.retryDelays.count - 1)
+        scheduleSync(after: delay)
+    }
+
+    private func scheduleSync(after delay: Duration) {
+        guard isForeground, token != nil, conflict == nil else { return }
         let generation = sessionGeneration
-        syncTask?.cancel()
-        syncTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: 1_200_000_000) }
+        let wait = waitForSync
+        scheduledSync = Task { @MainActor [weak self] in
+            do { try await wait(delay) }
             catch { return }
-            guard let self, self.sessionGeneration == generation, !Task.isCancelled else { return }
-            self.syncTask = nil
-            await self.sync(generation: generation)
+            guard let self, self.sessionGeneration == generation, self.isForeground, !Task.isCancelled else { return }
+            let task = self.scheduledSync
+            self.scheduledSync = nil
+            guard !self.syncing else { return }
+            self.automaticSync = task
+            await self.runSync(generation: generation)
+            if self.sessionGeneration == generation { self.automaticSync = nil }
         }
     }
 
     private func flushBeforeSharing(generation: UUID) async throws {
-        if dirty { await sync(generation: generation) }
+        if dirty { await runSync(generation: generation) }
         guard sessionGeneration == generation, user != nil else { throw CloudError.noSession }
-        guard !dirty else { throw CloudError.pendingSchedule }
+        guard isWorkspaceReady, !dirty else { throw CloudError.pendingSchedule }
     }
 
     private static func pushToken(_ token: String) throws -> String {
