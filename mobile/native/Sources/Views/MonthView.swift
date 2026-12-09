@@ -64,14 +64,14 @@ struct MonthView: View {
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button("今天") { selected = ScheduleDay(Date()) }
-                Button { sheet = .item(ScheduleItem(title: "", date: selected)) } label: {
+                Button { sheet = .newItem(ScheduleItem(title: "", date: selected)) } label: {
                     Label("新增排程", systemImage: "plus")
                 }
             }
         }
         .sheet(item: $sheet) { item in
             switch item {
-            case .item(let value): ItemEditor(store: store, item: value)
+            case .newItem(let value): ItemEditor(store: store, item: value, quickCapture: true)
             case .occurrence(let value): OccurrenceEditor(store: store, occurrence: value)
             case .note(let value): DailyNoteEditor(store: store, day: value)
             }
@@ -99,13 +99,17 @@ struct MonthView: View {
     private func dayCell(_ number: Int, date: ScheduleDay, count: Int) -> some View {
         Button { selected = date } label: {
             VStack(spacing: 4) {
-                Text(number.formatted()).font(.subheadline.monospacedDigit().weight(.semibold))
-                Circle().fill(count > 0 ? (selected == date ? .white : WorkspaceStyle.accent) : .clear)
+                Text(number.formatted())
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                Circle().fill(count > 0 ? (selected == date ? WorkspaceStyle.onAccent : WorkspaceStyle.accent) : .clear)
                     .frame(width: 4, height: 4)
             }
             .frame(maxWidth: .infinity, minHeight: 44)
             .background(selected == date ? WorkspaceStyle.accent : .clear, in: RoundedRectangle(cornerRadius: 9))
-            .foregroundStyle(selected == date ? .white : .primary)
+            .foregroundStyle(selected == date ? WorkspaceStyle.onAccent : .primary)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(ScheduleDisplay.label(date, format: "M 月 d 日 EEEE"))

@@ -283,70 +283,165 @@ private struct AccountView: View {
     }
 }
 
+@MainActor
 private struct SubscriptionView: View {
     @ObservedObject var store: CloudStore
-    @State private var products: [Product] = []
+    @ObservedObject private var recovery = NativeSubscriptions.recovery
+    @State private var plans: Plans = .loading
+    @State private var plansRequest = 0
     @State private var busy = false
     @State private var notice: String?
+
+    private enum Plans {
+        case loading
+        case loaded([Product])
+        case failed
+    }
+
+    private var pending: NativeSubscriptions.Outcome? {
+        recovery.pending(for: store.user?.appAccountToken)
+    }
 
     var body: some View {
         List {
             Section("工作排程 Pro") {
                 Text("升級後可新增更多排程和專案，並使用進階協作功能。")
-                if products.isEmpty, !busy { Text("目前無法取得訂閱方案。").foregroundStyle(.secondary) }
-                ForEach(products, id: \.id) { product in
-                    Button {
-                        perform {
-                            let generation = store.sessionGeneration
-                            let result = try await NativeSubscriptions.purchase(product, accountToken: store.user?.appAccountToken) {
-                                try await store.syncAppleEntitlements($0, generation: generation)
-                            }
-                            switch result {
-                            case .completed: notice = "購買完成。"
-                            case .pending: notice = "購買正在等待 Apple 確認。"
-                            case .cancelled: break
-                            }
-                        }
-                    } label: {
-                        LabeledContent(product.displayName, value: "\(product.displayPrice) / \(product.id.hasSuffix(".monthly") ? "月" : "年")")
-                    }
-                    .disabled(busy || store.user?.appAccountToken == nil)
-                }
+                LabeledContent("目前方案", value: store.user?.isPro == true ? "Pro" : "免費")
+                planRows
                 Text("訂閱會自動續訂。可在 Apple 帳號的訂閱管理中取消。")
                     .font(.footnote).foregroundStyle(.secondary)
-                Button("恢復購買") {
-                    perform {
-                        let generation = store.sessionGeneration
-                        let restored = try await NativeSubscriptions.restore(accountToken: store.user?.appAccountToken) {
-                            try await store.syncAppleEntitlements($0, generation: generation)
-                        }
-                        notice = restored ? "已恢復購買。" : "這個帳號沒有可恢復的訂閱。"
+            }
+            Section {
+                if pending == .applePending {
+                    Text("購買正在等待 Apple 確認。Apple 核准後，工作排程會接續驗證。")
+                } else if pending == .validationPending {
+                    Text("Apple 已確認購買，工作排程尚未完成驗證。請重新驗證這筆購買。")
+                }
+                if pending != nil {
+                    Button("重新驗證購買") { verifyPurchase() }
+                        .disabled(busy)
+                }
+                Button("恢復購買") { verifyPurchase(restoreWithApple: true) }
+                .disabled(busy || store.user?.appAccountToken == nil)
+                Button("管理訂閱") {
+                    perform { _ in
+                        try await NativeSubscriptions.manage()
+                        return nil
                     }
                 }
-                .disabled(busy || store.user?.appAccountToken == nil)
-                Button("管理訂閱") { perform { try await NativeSubscriptions.manage() } }
+                .disabled(busy)
                 Link("使用條款", destination: StoreLinks.terms)
                 Link("隱私權政策", destination: StoreLinks.privacy)
             }
-            if busy { ProgressView() }
+            if busy { ProgressView("正在處理訂閱") }
             if let notice { Text(notice).font(.footnote) }
         }
         .navigationTitle("訂閱")
-        .task {
-            busy = true
-            defer { busy = false }
-            do { products = try await NativeSubscriptions.products() }
-            catch { notice = error.localizedDescription }
+        .task(id: plansRequest) {
+            await loadPlans()
         }
     }
 
-    private func perform(_ request: @escaping () async throws -> Void) {
+    @ViewBuilder
+    private var planRows: some View {
+        switch plans {
+        case .loading:
+            ProgressView("正在載入訂閱方案")
+        case .loaded(let products):
+            ForEach(products, id: \.id) { product in
+                Button {
+                    purchase(product)
+                } label: {
+                    LabeledContent(product.displayName, value: "\(product.displayPrice) / \(product.id == NativeSubscriptions.monthlyID ? "月" : "年")")
+                }
+                .disabled(busy || pending != nil || store.user?.appAccountToken == nil)
+            }
+            if products.count < NativeSubscriptions.productIDs.count {
+                planRetry(products.isEmpty ? "目前無法取得訂閱方案。" : "部分訂閱方案暫時無法載入。")
+            }
+        case .failed:
+            planRetry("目前無法取得訂閱方案。")
+        }
+    }
+
+    private func planRetry(_ message: String) -> some View {
+        Group {
+            Text(message).foregroundStyle(.secondary)
+            Button("重新載入方案") {
+                plans = .loading
+                plansRequest += 1
+            }
+        }
+    }
+
+    private func loadPlans() async {
+        do {
+            let products = try await NativeSubscriptions.products()
+            if !Task.isCancelled { plans = .loaded(products) }
+        } catch {
+            if !Task.isCancelled { plans = .failed }
+        }
+    }
+
+    private func purchase(_ product: Product) {
+        perform { generation in
+            let result = try await NativeSubscriptions.purchase(
+                product,
+                accountToken: store.user?.appAccountToken,
+                generation: generation,
+                hasPro: store.user?.isPro == true,
+                isCurrentAccount: { store.sessionGeneration == generation }
+            ) {
+                try await store.syncAppleEntitlements($0, generation: generation)
+            }
+            return message(for: result)
+        }
+    }
+
+    private func verifyPurchase(restoreWithApple: Bool = false) {
+        perform { generation in
+            let account = store.user?.appAccountToken
+            let submit: NativeSubscriptions.Submit = {
+                try await store.syncAppleEntitlements($0, generation: generation)
+            }
+            let result = if restoreWithApple {
+                try await NativeSubscriptions.restore(accountToken: account, generation: generation, submit: submit)
+            } else {
+                try await NativeSubscriptions.refresh(accountToken: account, generation: generation, submit: submit)
+            }
+            return message(for: result)
+        }
+    }
+
+    private func message(for result: NativeSubscriptions.Outcome) -> String? {
+        switch result {
+        case .synchronized:
+            return store.user?.isPro == true
+                ? "工作排程已確認購買，Pro 已啟用。"
+                : "工作排程已核對購買紀錄，目前沒有生效的 Pro 訂閱。"
+        case .noPurchase:
+            return "這個帳號沒有可恢復的 Apple 訂閱。"
+        case .cancelled, .applePending, .validationPending:
+            return nil
+        }
+    }
+
+    private func perform(_ request: @escaping @MainActor (UUID) async throws -> String?) {
+        guard !busy else { return }
+        let generation = store.sessionGeneration
         busy = true
         notice = nil
         Task {
             defer { busy = false }
-            do { try await request() }
-            catch { notice = error.localizedDescription }
+            guard store.sessionGeneration == generation else { return }
+            do {
+                let result = try await request(generation)
+                if store.sessionGeneration == generation { notice = result }
+            } catch is CancellationError {
+                return
+            } catch {
+                if store.sessionGeneration == generation { notice = error.localizedDescription }
+            }
         }
     }
 }
