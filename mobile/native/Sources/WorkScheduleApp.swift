@@ -18,7 +18,7 @@ struct WorkScheduleApp: App {
 
     @MainActor
     init() {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if ProcessInfo.processInfo.arguments.contains("--preview-workspace") {
             _store = StateObject(wrappedValue: PreviewWorkspace.store())
             return
@@ -167,9 +167,22 @@ private struct InitialScheduleView: View {
 
 struct WorkspaceView: View {
     @ObservedObject var store: CloudStore
-    @State private var tab: Tab = .agenda
+    @State private var tab: Tab
 
-    private enum Tab: Hashable { case agenda, month, projects, settings }
+    private enum Tab: String, Hashable { case agenda, month, projects, settings }
+
+    init(store: CloudStore) {
+        self.store = store
+        var initial: Tab = .agenda
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "--preview-tab"), idx + 1 < args.count,
+           let parsed = Tab(rawValue: args[idx + 1]) {
+            initial = parsed
+        }
+        #endif
+        _tab = State(initialValue: initial)
+    }
 
     var body: some View {
         TabView(selection: $tab) {
