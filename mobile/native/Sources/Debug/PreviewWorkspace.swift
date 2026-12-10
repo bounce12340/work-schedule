@@ -1,4 +1,4 @@
-#if DEBUG && targetEnvironment(simulator)
+#if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
 import Foundation
 
 @MainActor
