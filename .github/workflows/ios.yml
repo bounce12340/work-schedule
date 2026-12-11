@@ -90,7 +90,9 @@ on:
     - cron: '47 21 * * *'
 
 concurrency:
-  group: ios-build
+  # 補送（排程／submit_only）另一組：同一組只留一個等待中的 run，排程的補送若和打包同組，
+  # 會把正在排隊的打包擠掉。補送與送審即使同時跑，腳本也會先看「有沒有東西在審」。
+  group: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.submit_only)) && 'ios-catchup' || 'ios-build' }}
   cancel-in-progress: false   # 上傳到一半被砍會留下不確定的 build，排隊等前一次做完
 
 jobs:
