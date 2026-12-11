@@ -42,7 +42,8 @@ public/terms.html      使用條款（不用登入；訂閱 app 的審查要求�
 public/subscribe.html  網頁版訂閱的結帳頁（唯一載入 Paddle.js 的地方；index.html 維持零外部相依）
 tools/lib/signed-in.mjs 瀏覽器驗證腳本過閘門用：把「登入過」寫進 cloudMeta
 mobile/                iOS app 外殼（Capacitor；自己的 package.json，見〈iOS app〉）
-.github/workflows/ios.yml  在 GitHub 的 Mac 上打包、簽章、上傳到 App Store Connect（手動觸發）
+.github/workflows/ios.yml  在 GitHub 的 Mac 上打包、簽章、上傳到 App Store Connect，並在 ubuntu 上自動送審（見〈iOS app〉）
+tools/asc-submit.mjs   App Store Connect API：等 build 處理完、掛版本、填新功能、送審（零相依，ES256 JWT 自己簽）
 ```
 
 **前端沒有 build step。** 唯一的前端外部資源是 Google Fonts CDN，離線時退回系統字型但功能不受影響。
@@ -61,6 +62,7 @@ mobile/                iOS app 外殼（Capacitor；自己的 package.json，見
 | `tests/ai.test.mjs` | AI 端點的限流、記錄、金鑰不外洩 | 直接 import，並注入假的 `fetch` |
 | `tests/deps.test.mjs` | 前置作業的配對與擋環、「不在」不影響任何計算、`normalizeItems` 的 `noticeOnly` | 從 `index.html` 抽真正的原始碼求值 |
 | `tests/absence.test.mjs` | `absences` 的正規化、v1→v2→v3 逐階升級、三方合併（含基準／遠端仍是舊形狀） | 從 `index.html` 抽〈富文字〉〈持久化〉〈三方合併〉三個區段求值 |
+| `tests/asc-submit.test.mjs` | 自動送審：JWT 形狀與簽章可驗（exp ≤ 20 分鐘、等一小時中途換 token）、等處理完／逾時／INVALID、有東西在審（四種版本狀態與送審中）一個寫入都不發、建新版本／沿用準備中／退件換 build（含 UNRESOLVED_ISSUES 重用）、「新功能」每個語系都填、AFTER_APPROVAL、Apple 的 body 進 log 而金鑰與 JWT 不進、補送只送最新且比上架中新的、workflow 的開關／排程時間／清金鑰 | 直接 import；攔 `fetch` 當假的 ASC API（形狀照官方文件，**沒對過真的 Apple**）；二十九種突變各自驗過會紅 |
 | `tests/appauth.test.mjs` | Bearer 與 cookie 並存、購買證明驗簽（五種失敗一種成功）、email 驗證碼、app 註冊／登入 | 直接 import；`tests/fake-apple.mjs` 用純 JS 的 DER 編碼器自己當 Apple 簽憑證鏈 |
 | `tests/account-delete.test.mjs` | 刪除自己的帳號：每張表清空、**別人的每一列原樣**、session 失效；**訂閱中不能刪**：網頁訂閱還在續訂 409 `paddle_active`（每張表原樣、不留記錄）、Paddle 說已排定取消／已取消可刪、**問不到 Paddle（5xx／非 JSON／連線失敗／沒設 key）也擋 `paddle_unknown` 且 key 與上游錯誤原文不外洩**、已過期／Apple 有效／admin 永久／沒方案照刪且不打 Paddle | 直接 import Worker 端模組 |
 | `tests/cors.test.mjs` | iOS app 來源的 CORS：預檢、正常與錯誤回應都帶標頭、別的來源與同源不加、永不開 credentials | 直接打 Worker 的 `fetch` 入口 |
@@ -111,7 +113,7 @@ npm run db:init:local  # 對本機 miniflare D1 建表（--local 的資料庫與
 npm run db:init        # 對遠端 D1 建表
 npm run admin:reset    # 破窗鎚：直接改密碼（見〈破窗鎚〉）
 npm run deploy         # 部署
-npm test               # 全部測試檔（node:test，不需安裝任何東西；目前 729 個測試）
+npm test               # 全部測試檔（node:test，不需安裝任何東西；目前 773 個測試）
 ```
 
 跑單一測試檔或單一測試（`npm test` 沒有轉發參數的管道，直接用 node）：
@@ -919,6 +921,9 @@ Turnstile 擋得住「一秒鐘一萬次」的機器人，擋不住「一分鐘�
 | **archive 走 ad-hoc 簽章**（`CODE_SIGN_STYLE=Manual` + `CODE_SIGN_IDENTITY="-"` + `AD_HOC_CODE_SIGNING_ALLOWED=YES`），正式簽章留給 `exportArchive` | 自動簽章的 archive 一律用**開發用**身分，那種描述檔必須綁至少一台實體裝置，帳號沒裝置就失敗（第一次打包：「Your team has no devices」）；在 archive 硬指定 `Apple Distribution` 又會被 Xcode 拒絕為「conflicting provisioning settings」（第二次）。export（`app-store-connect` + `signingStyle automatic` + `-allowProvisioningUpdates`）自己用**發佈用**身分重簽，不綁裝置，憑證由 Xcode 雲端簽章代管，runner 不需要 .p12。**不要把 `project.pbxproj` 的 `CODE_SIGN_IDENTITY` 改成 Distribution**，那會讓本機用 Xcode 打包也撞同一個錯。**但「完全不簽」是錯的**（原本寫 `CODE_SIGNING_ALLOWED=NO`）：沒有簽章那一步，entitlements 就不會被寫進 archive，而 `exportArchive` 重簽時是從 archive 身上讀「原本要求了什麼」——讀到空的就簽出一個沒有推播權限的 app。ad-hoc 簽章把 entitlements 真的寫進去，同時一樣不需要描述檔、不綁裝置、不需要 .p12（build 13／14 兩次都栽在這裡，見 `docs/postmortems/2026-09-17-aps-entitlement-stripped.md`）。`ios.yml` 現在在 archive 之後**斷言** `aps-environment = production` 真的在裡面，缺了就擋下這次打包 |
 | `ASC_KEY_ID` 那把金鑰的角色**必須是 Admin** | 雲端簽章要用雲端代管的發佈憑證，App Manager／Developer 金鑰被拒（第三次打包：「You haven't been given access to cloud-managed distribution certificates」）。使用者帳號有「Access to Cloud Managed Distribution Certificate」的勾選框，**API 金鑰沒有**，只能靠角色。代價是這把金鑰權限很大，只放在 GitHub secrets、跑完就刪 |
 
+| **打包上傳之後自動送審，審核通過自動上架**（`submit` job＋`tools/asc-submit.mjs`；ubuntu，不佔 Mac）：等 build 在 ASC 處理成 `VALID`（最多 60 分鐘，逾時要紅）→ 找或建這個版本號的 appStoreVersion → `releaseType=AFTER_APPROVAL` → 掛 build → 每個語系的「新功能」填泛用文字（zh-Hant 中文、其餘英文）→ 建 reviewSubmission、加項目、`submitted=true` | 使用者的裁決：不想每次合併還要手動去 App Store Connect 按送審。**自動打包的是 legacy（Capacitor）那一版**（`IOS_APP` 只有手動選 native 才是原生版；原生版手動上傳時同樣接著送審，版本號取專案的 `MARKETING_VERSION`）。**有東西在審（等待審核／審核中／等待開發者上架／處理中，或送審本身在進行）就不打斷**：log 寫「排隊中」、job 不紅。被退件（REJECTED／DEVELOPER_REJECTED）的版本重用、換新 build 再送；退件後留著的 `UNRESOLVED_ISSUES` 送審重用並把項目標成 resolved（Apple 不允許那時另建新送審，**這條沒有官方文件背書**）。**送審失敗 job 變紅**，Apple 回的 body 印在 log、金鑰與 JWT 一律遮蔽；上傳已成功的部分不受影響。**開關：repo 變數 `ASC_AUTO_SUBMIT` 設成 `false`** 只停送審（打包與上傳照舊）；`vars.ASC_AUTO_SUBMIT != 'false'`，沒設就是開 |
+| **版本號自動往上加**：自動的打包一律 `<major>.<minor>.<run_number>`（major.minor 取 `mobile/package.json`，build 號也是 `run_number`）；手動觸發的 `version` 欄位可覆寫；原生版沒給就用專案的 `MARKETING_VERSION` | App Store 要求每次送審的版本號比上架中的大，原本得手動改 `package.json`。**archive 用的版本號與送審找／建的版本號是 workflow 同一個步驟（`ver`）的輸出**，所以送的一定是打包的那一個。⚠️ 原生版（1.4.x）上架之後，legacy 的 `1.3.N` 會比它小而被 Apple 拒絕：那時要把 `mobile/package.json` 的 major.minor 調到比原生版大 |
+| **每天一次補送**（`schedule`，UTC 21:47＝太平洋下午 1–2 點，避開整點與 06:00–09:00；只跑 `catchup` job，不打包）與手動 `submit_only` | 確保「最後一次合併」不會因為當時前一版還在審而永遠卡住：最新的 `VALID` build 比上架中的版本新、而且沒有東西在審，才送那一個。`concurrency` 同一組只留一個等待中的 run，排隊的 run 被更新的取代時，補送就是接手的人 |
 | 打包**自動跑**：main 的 CI 全綠、而且這次動到 `public/index.html` 或 `mobile/` | 原本寫的是「只在手動觸發或 tag 時跑，Mac runner 貴而且慢」。**「貴」這個前提過期了**——這是公開 repo，GitHub 的標準 runner 對公開 repo 不計費（同〈忘記密碼〉那節：「系統沒有寄信基礎設施」在接上 AgentMail 之後就不成立了，設計決定的前提會過期）。真正的代價是「打出沒有人要的 build」，所以兩道閘門都不能拿掉 |
 | 掛在 **`workflow_run`（CI 完成）** 而不是 `on.push` | `on.push` 與 CI 並行，測試還沒跑完就開始打包了。`workflow_run` 拿得到那一次的結論，才擋得住「紅的 commit 變成手機上的 app」 |
 | `workflow_run` 的兩個 checkout **都要指名 `head_sha`** | 那種觸發預設 checkout 的是預設分支的最新狀態，不是觸發那一次的 commit。漏掉的話判斷與打包的都是別的東西，而且不會報錯 |
@@ -926,7 +931,11 @@ Turnstile 擋得住「一秒鐘一萬次」的機器人，擋不住「一分鐘�
 | 判斷放在一個 ubuntu 的小 job（`decide`），不是在 Mac job 裡逐步 `if` | Mac runner 連開都不用開；而且「要不要打包」的理由集中在一個地方看得完 |
 | 看不到上一個 commit 時**寧可打包** | 漏打一次要等下一輪，多打一次只是浪費三分鐘。判斷靠 `HEAD~1..HEAD`，前提是 PR 一律 squash 合併 |
 
-**改版時要做的事**：`mobile/package.json` 的 `version` 往上加（build 號是 GitHub 的 `run_number`，不用管）→ **合併進 main 就會自動打包上傳**（CI 綠、且動到 `public/index.html` 或 `mobile/`）→ App Store Connect 送審。手動觸發與 `ios-v*` tag 仍然留著，兩者都不看路徑條件。
+**改版時要做的事**：什麼都不用手動做——**合併進 main 就會自動打包、上傳、送審，審核通過自動上架**（CI 綠、且動到 `public/index.html` 或 `mobile/`；版本號 `<major>.<minor>.<run_number>` 自動往上）。只有要換大版本時才改 `mobile/package.json` 的 major.minor。手動觸發與 `ios-v*` tag 仍然留著，兩者都不看路徑條件；手動可指定 `version`、取消 `submit`、或勾 `submit_only` 只補送。想暫停自動送審：repo 變數 `ASC_AUTO_SUBMIT=false`。
+
+**自動送審的前提（在 App Store Connect 做一次）**：App 必須已經**手動上架過一版**（第一個版本沒有「新功能」欄位，API 會拒絕）；年齡分級、隱私問卷（App 隱私權）、審核聯絡資訊（App 審核資訊）都填好（它們沿用上一版，缺的話 Apple 在送審那一步回錯）；`ASC_KEY_ID` 那把金鑰是 **Admin**（沿用打包的那把；沒有新 secret）。
+
+**第一次真跑才是真正的驗證**——這支腳本在開發機上只對假的 ASC API 驗過，Apple 實際回應的欄位（`appStoreState`／`appVersionState` 名稱、退件重送的 `resolved` 流程）要靠它。看法：GitHub Actions 的 `iOS` workflow → `submit` job 的 log（會寫「建立版本」「已掛上 build」「「新功能」已填 N 個語系」「已送審」；排隊中是 notice）→ App Store Connect 的 App → 該版本應該是「等待審核」、發行方式「審核通過後自動發行」、「新功能」兩個語系都有字。失敗時 job 紅、log 有 `::error::` 與 Apple 的原文。**補送**：Actions → iOS → Run workflow → 勾 `submit_only`（不打包，直接把最新的 VALID build 送審）。
 
 **部署順序**：`migrations/005-app-purchase.sql`、`006-plan.sql`、`007-streak-mail.sql`、`008-push.sql`、`009-leave-days.sql`、`010-mail-log.sql` 、`011-mail-sender.sql` 、`012-unsub-token.sql` 、`014-paddle.sql` 與 `015-mcp.sql` 與 `016-mcp-requests.sql` 與 `017-agent-workspace.sql` 與 `018-agent-notify.sql` 與 `019-project-prs.sql` 與 `020-history-scope-share.sql` 都要在部署新 Worker **之前**跑（**`020` 有六句 `ALTER`：`mcp_tokens` 與 `oauth_codes` 各加 `scope`／`project_id`、`reminder_feed` 加 `weekly_mail`／`weekly_mail_week`——漏跑的話每一個 MCP 呼叫都失敗、OAuth 授權失敗、`/api/reminder` 讀不出來；`state_versions`、`project_shares` 是新增資料表，漏跑只讓那幾條路失敗**）（**`019` 含 `ALTER TABLE mcp_activity ADD COLUMN batch_id`——漏跑的話每一個 agent 寫入工具都失敗（同 `017` 的 `conn_id`）；其餘是新增資料表 `project_prs`、`github_hooks`，漏跑只讓 PR 相關的工具與端點失敗**）（**`018` 是 `ALTER TABLE reminder_feed ADD COLUMN agent_notify`——漏跑的話 `/api/reminder` 的讀寫與逾期提醒的 SELECT 全部失敗，「我的帳號」的通知區整個讀不出來；它也建 `agent_notify_state`，那張是新增資料表，漏跑只讓 agent 通知失敗、不會讓 agent 的提問失敗**）（**`017` 含 `ALTER TABLE mcp_activity ADD COLUMN conn_id`——漏跑的話每一個 agent 寫入工具都失敗；它還回填既有連線的設定列，漏跑或晚跑的話所有現存連線會被當成暫停**）（`010` 是新增資料表，漏跑只會讓寄信多一行警告，不會 500；**`011` 是加欄位，漏跑會讓 `/api/admin/mail-log` 的 SELECT 直接失敗**）（`getSessionUser` 的 SELECT 讀 `plan_source`，欄位不在**每一個**登入請求都會 500；`007`／`008`／`009` 的欄位則是 `/api/reminder` 與 cron 會讀），理由見〈資料庫結構變更〉。006 跑完、Worker 部署完之後，還要到 `/admin` 把既有的兩個帳號設成「Pro（永久）」——漏掉的症狀是他們的第四個專案被擋，當場就會知道。
 
@@ -2222,7 +2231,7 @@ class 命名沿用 `type-<type>`（列）與 `type-badge <type>`（徽章）；�
 12. **純告知（`item.noticeOnly`）什麼都不算**：不長勾選框、永遠不逾期，也不進今日／本週／逾期／會議四張卡、已完成區、範圍列的數字與遊戲化。行事曆訂閱看得到，提醒信與推播不通知。「只看未完成」**不影響它**
 13. 前置作業的狀態不進提醒信與 ICS——那兩者的內容由前端展開後推上去，加進去等於再開一條會分歧的路
 14. **免費版有上限**：大項目與甘特專案各最多 3 個、AI 每天 5 次；Pro（app 內自動續訂訂閱）不限。降級不刪資料，只是不能再新增。在 app 裡註冊仍要附 Apple 的購買證明——一個 Apple ID 一個帳號，那是防濫用不是收費
-15. **前端每次改版，app 要重新打包送審**：`index.html` 內建在 app 裡（自動更新是之後的子專案）。**打包本身已經自動化**——合併進 main、CI 全綠、而且動到 `public/index.html` 或 `mobile/` 就會自己打包並上傳到 TestFlight；要送審仍然要自己去 App Store Connect 按
+15. **前端每次改版，app 要重新打包送審**：`index.html` 內建在 app 裡（自動更新是之後的子專案）。**打包、上傳與送審都已經自動化**——合併進 main、CI 全綠、而且動到 `public/index.html` 或 `mobile/` 就會自己打包、上傳、送審並在通過後自動上架（有東西在審時排隊、每天補送一次；`ASC_AUTO_SUBMIT=false` 停用送審）。人還要做的只剩處理退件與審核員的問題
 16. **網頁上不開放陌生人自己註冊**：註冊只在 app 裡發生；網頁註冊仍走管理者核准，留給例外
 17. **遊戲化的數字從 2026-09-17 起算**：之前的完成沒有時間戳，不算按時；連續天數不防「把日期往後改」。**開機的載入畫面只在開機演一次**（約 3 秒：高山湖泊、櫻花在湖邊長大、夥伴走來走去、進度條），切頁籤不播；**點一下就跳過**，3400ms 的上限由 CSS 保證（JS 不跑也會走），`prefers-reduced-motion` 開著時完全不出現。進度條是時間做的，不是真的在量載入
 18. **推播只有 iOS app 有**：網頁版沒有（Web Push 要另一套金鑰與另一條 service worker 路徑，刻意不做）。推播**不取代 email**，兩者各自有開關——token 會因為換手機／刪 app／關權限而安靜失效，信箱是唯一不會這樣消失的管道
