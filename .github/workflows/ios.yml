@@ -39,6 +39,17 @@
 # exportArchive（method=app-store-connect、signingStyle=automatic、-allowProvisioningUpdates）
 # 自己會用「發佈用」身分重簽：不綁裝置，發佈憑證由 Xcode 雲端簽章代管，runner 上不需要
 # 任何 .p12。上架只需要這一種簽章。
+#
+# 送審也是自動的（見 submit／catchup 兩個 job 與 tools/asc-submit.mjs）：build 上傳之後，
+# 在 ubuntu 上等它在 App Store Connect 處理完，掛上版本、填「新功能」、送審，審核通過
+# 自動上架。三道保險：
+#   - repo 變數 ASC_AUTO_SUBMIT 設成 false 就停用（只停送審，打包與上傳照舊）
+#   - 已經有一版在審（等待審核／審核中／等待開發者上架）就**不打斷**，log 寫「排隊中」
+#   - 每天一次的排程只跑補送：有比上架中更新的 VALID build、而且沒有東西在審，就送最新的那個，
+#     確保最後一次合併不會因為當時前一版還在審而永遠卡住
+# 版本號：自動的那幾條一律 <major>.<minor>.<run_number>（major.minor 取 mobile/package.json），
+# 每次打包都比上一次大，不必再手動改 version。手動觸發可用 version 欄位指定。
+# App 必須先手動上架過一版，並且年齡分級、隱私問卷、審核聯絡資訊都填過（送審時 Apple 才收）。
 name: iOS
 
 on:
@@ -53,6 +64,18 @@ on:
         description: 上傳到 App Store Connect（false 只打包、把 .ipa 留成 artifact）
         type: boolean
         default: false
+      version:
+        description: 版本號（留空＝<major>.<minor>.<run_number>，major.minor 取 mobile/package.json）
+        type: string
+        default: ''
+      submit:
+        description: 上傳之後接著送審（ASC_AUTO_SUBMIT 設成 false 時一律不送）
+        type: boolean
+        default: true
+      submit_only:
+        description: 只補送，不打包：把 App Store Connect 上最新的 VALID build 送審（沒有東西在審、而且比上架中更新才送）
+        type: boolean
+        default: false
   push:
     tags: ['ios-v*']
   # main 的 CI 跑完就檢查一次。掛在 CI 後面而不是直接 on.push，是為了「CI 綠了才打包」——
@@ -61,6 +84,10 @@ on:
     workflows: ['CI']
     types: [completed]
     branches: [main]
+  # 每天補送一次（只跑 catchup，不打包）。UTC 21:47＝太平洋時間下午 1–2 點，台北清晨 5:47：
+  # 避開整點與太平洋時間 06:00–09:00 的排程高峰。
+  schedule:
+    - cron: '47 21 * * *'
 
 concurrency:
   group: ios-build
@@ -69,6 +96,8 @@ concurrency:
 jobs:
   decide:
     name: 判斷要不要打包
+    # 補送（排程與 submit_only）不打包
+    if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.submit_only) }}
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.check.outputs.build }}
@@ -122,7 +151,13 @@ jobs:
     # the latest Release Candidates (RC)」（第五次打包就是這樣紅的，前面四關全過）。
     runs-on: macos-26
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      build_number: ${{ steps.ver.outputs.build_number }}
+      bundle_id: ${{ steps.ver.outputs.bundle_id }}
+      uploaded: ${{ steps.uploaded.outputs.uploaded }}
     env:
+      VERSION_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
       IOS_APP: ${{ github.event_name == 'workflow_dispatch' && inputs.app == 'native' && 'native' || 'legacy' }}
     steps:
       # 同 decide：workflow_run 觸發時要指名那一次的 commit，不然打包的是別的東西
@@ -184,19 +219,38 @@ jobs:
           printf '%s\n' "$ASC_API_KEY_P8" > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
           chmod 600 ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
 
-      - name: 決定 Xcode 專案與 build 號
+      # 版本號（marketing version）：
+      #   手動給了 version 就用它；否則 legacy 一律 <major>.<minor>.<run_number>，每次打包都比上一次大，
+      #   不必再手動改 mobile/package.json。原生版沒給就用它專案裡的 MARKETING_VERSION。
+      # 這個值同時是「archive 用的版本號」與「送審時要找／建立的版本號」，一份來源，兩邊才不會對不上。
+      - name: 決定 Xcode 專案、版本號與 build 號
+        id: ver
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           if [ "$IOS_APP" = native ]; then
+            PBX=mobile/native/WorkSchedule.xcodeproj/project.pbxproj
             echo 'IOS_PROJECT=mobile/native/WorkSchedule.xcodeproj' >> "$GITHUB_ENV"
             echo 'IOS_SCHEME=WorkSchedule' >> "$GITHUB_ENV"
+            VERSION="${VERSION_INPUT:-$(sed -n 's/.*MARKETING_VERSION = \([0-9][0-9.]*\);.*/\1/p' "$PBX" | head -1)}"
+            BUNDLE_ID=$(sed -n 's/.*PRODUCT_BUNDLE_IDENTIFIER = \([A-Za-z0-9.-]*\);.*/\1/p' "$PBX" | head -1)
+            if [ -n "$VERSION_INPUT" ]; then echo "NATIVE_MARKETING_VERSION=$VERSION_INPUT" >> "$GITHUB_ENV"; fi
           else
-            VERSION=$(node -p "require('./mobile/package.json').version")
+            VERSION="${VERSION_INPUT:-$(node -p "const [a,b]=require('./mobile/package.json').version.split('.'); a+'.'+b+'.'+process.env.RUN_NUMBER")}"
+            BUNDLE_ID=$(node -p "require('./mobile/capacitor.config.json').appId")
             echo "LEGACY_MARKETING_VERSION=$VERSION" >> "$GITHUB_ENV"
             echo 'IOS_PROJECT=mobile/ios/App/App.xcodeproj' >> "$GITHUB_ENV"
             echo 'IOS_SCHEME=App' >> "$GITHUB_ENV"
           fi
-          echo "BUILD_NUMBER=${{ github.run_number }}" >> "$GITHUB_ENV"
-          echo "$IOS_APP build ${{ github.run_number }}"
+          if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::版本號「$VERSION」格式不對（要 主.次.修訂，三段數字）"; exit 1
+          fi
+          test -n "$BUNDLE_ID" || { echo "::error::讀不到 bundle id"; exit 1; }
+          echo "BUILD_NUMBER=$RUN_NUMBER" >> "$GITHUB_ENV"
+          {
+            echo "version=$VERSION"; echo "build_number=$RUN_NUMBER"; echo "bundle_id=$BUNDLE_ID"
+          } >> "$GITHUB_OUTPUT"
+          echo "$IOS_APP $VERSION (build $RUN_NUMBER) $BUNDLE_ID"
 
       - name: 封存 iOS App
         env:
@@ -212,6 +266,7 @@ jobs:
                    CODE_SIGN_IDENTITY=- AD_HOC_CODE_SIGNING_ALLOWED=YES PROVISIONING_PROFILE_SPECIFIER=)
           else
             args+=(CODE_SIGNING_ALLOWED=NO)
+            if [ -n "${NATIVE_MARKETING_VERSION:-}" ]; then args+=(MARKETING_VERSION="$NATIVE_MARKETING_VERSION"); fi
           fi
           if ! xcodebuild archive \
             -project "$IOS_PROJECT" \
@@ -352,6 +407,13 @@ jobs:
           xcrun altool --upload-app -f "$RUNNER_TEMP/export/$IOS_SCHEME.ipa" -t ios \
             --api-key "$ASC_KEY_ID" --api-issuer "$ASC_ISSUER_ID"
 
+      # 上傳「真的完成了」才標記：legacy 是 export 步驟的 destination=upload 成功，
+      # 原生版是 altool 成功。前面任何一步失敗都走不到這裡，submit job 因此不會去送一個不存在的 build。
+      - name: 標記已上傳
+        id: uploaded
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.upload }}
+        run: echo "uploaded=true" >> "$GITHUB_OUTPUT"
+
       - name: 保留 .ipa（只打包不上傳時）
         if: ${{ github.event_name == 'workflow_dispatch' && !inputs.upload }}
         uses: actions/upload-artifact@v4
@@ -363,3 +425,75 @@ jobs:
       - name: 清掉金鑰
         if: always()
         run: rm -rf ~/private_keys
+
+  # ── 送審 ────────────────────────────────────────────────────────────────
+  # 只在 ubuntu 上跑，不需要 Mac。開關：repo 變數 ASC_AUTO_SUBMIT 設成 false 就停用。
+  # 送審失敗要讓 job 變紅（上傳已經成功的部分不受影響——build 在 App Store Connect 上還在，
+  # 之後的補送或手動 submit_only 都接得上）。
+  submit:
+    name: 送審（審核通過自動上架）
+    needs: build
+    if: ${{ needs.build.result == 'success' && needs.build.outputs.uploaded == 'true' && vars.ASC_AUTO_SUBMIT != 'false' && (github.event_name != 'workflow_dispatch' || inputs.submit) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90   # 等 build 處理最多 60 分鐘
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 寫入 App Store Connect API 金鑰
+        env:
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+        run: |
+          test -n "$ASC_API_KEY_P8" || { echo "::error::缺少 secret ASC_API_KEY_P8"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s\n' "$ASC_API_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/asc/AuthKey.p8"
+      - name: 等處理完並送審
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          export ASC_KEY_PATH="$RUNNER_TEMP/asc/AuthKey.p8"
+          node tools/asc-submit.mjs --mode build \
+            --bundle-id "${{ needs.build.outputs.bundle_id }}" \
+            --version "${{ needs.build.outputs.version }}" \
+            --build "${{ needs.build.outputs.build_number }}"
+      - name: 清掉金鑰
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc"
+
+  # ── 每天補送 ─────────────────────────────────────────────────────────────
+  # 排程與手動的 submit_only 走這裡：不打包，只看 App Store Connect 現況。
+  # 有比上架中更新的 VALID build、而且沒有東西在審，就送最新的那個。
+  catchup:
+    name: 補送最新的 build
+    if: ${{ vars.ASC_AUTO_SUBMIT != 'false' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.submit_only)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 寫入 App Store Connect API 金鑰
+        env:
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+        run: |
+          test -n "$ASC_API_KEY_P8" || { echo "::error::缺少 secret ASC_API_KEY_P8"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s\n' "$ASC_API_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/asc/AuthKey.p8"
+      - name: 補送
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          export ASC_KEY_PATH="$RUNNER_TEMP/asc/AuthKey.p8"
+          node tools/asc-submit.mjs --mode catchup \
+            --bundle-id "$(node -p "require('./mobile/capacitor.config.json').appId")"
+      - name: 清掉金鑰
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc"
